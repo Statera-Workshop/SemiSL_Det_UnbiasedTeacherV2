@@ -1,0 +1,17 @@
+{
+ "name": "semidet_ut_v2",
+ "group": "SEMISL_A",
+ "stage": "S-train",
+ "verdict": "fail",
+ "reason": "mAP50 not above the supervised-only reference",
+ "metric": "val mAP50 (Car, Pedestrian, Cyclist)",
+ "value": 0.2049,
+ "chance": 0.3259,
+ "first10_loss": 2.95909,
+ "last10_loss": 0.29722,
+ "gpu_h": 0.126,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-22 10:57",
+ "notes": "Unbiased Teacher v2 (Liu et al. 2022): anchor-free student with a size log-variance head (Laplace NLL), pseudo regression only where the teacher's uncertainty is below its median (listen-to-student); 501 labelled / 4510 unlabelled / 2470 val frames; 6000 steps, evaluated with the EMA teacher; seed 777"
+}
