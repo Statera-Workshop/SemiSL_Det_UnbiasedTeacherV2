@@ -1,6 +1,7 @@
 """semidet.py - semi-supervised object detection on KITTI_5k, first-pass convergence check (S).
 
     python p3/semidet.py --model stac   # stac humble_teacher pseco consistent_teacher efficient_teacher ut_v2 labelmatch
+                                        # B (12-28): csd instant_teaching ismt mixteacher rethinking_pl
 Data: data/kdet.npz (p3/prep_p3kdet.py), KITTI_5k 160 x 512, classes Car / Pedestrian / Cyclist; a fixed 10 % of the
 train frames labelled (split seed 777), the rest unlabelled. Metric: val mAP50. Detector: detkit CenterNet-lite
 (ResNet-18 ImageNet) for every method (the papers use Faster R-CNN / FCOS / YOLOv5; the semi-supervised part is
@@ -21,7 +22,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from p3common import DATA, finish, loss_decreased, make_run, seed  # noqa: E402
-from detkit import CenterNet, decode, det_loss, dets_to_boxes, evaluate, flip, strong, targets, to_x  # noqa: E402
+from detkit import CenterNet, decode, det_loss, dets_to_boxes, evaluate, flip, iou, strong, targets, to_x  # noqa: E402
 from sslkit import ema  # noqa: E402
 
 NOTES = {
@@ -42,6 +43,25 @@ NOTES = {
                   "pseudo boxes per frame match the labelled class distribution (distribution-consistency "
                   "re-sampling), no proposal self-assignment",
 }
+
+
+NOTES.update({
+    "csd": "CSD (Jeong et al. 2019): consistency-based, no teacher - flip consistency (MSE of the sigmoid heat-maps "
+           "of an unlabelled image and its flipped copy, flipped back), background elimination (only cells whose "
+           "max class probability > 0.5), weight ramped up over the first quarter",
+    "instant_teaching": "Instant-Teaching (Zhou et al. 2021) reduced: EMA teacher pseudo boxes (>= 0.5) on two "
+                        "unlabelled images; the student learns on their strong-augmented mixup (0.5 / 0.5) with "
+                        "the union of both box sets. Workshop: co-rectification with a second model omitted",
+    "ismt": "ISMT (Yang et al. 2021) reduced: two EMA teachers (decay 0.999 and 0.99) - their sigmoid heat-maps "
+            "are averaged before decoding (pseudo boxes >= 0.5), mean-teacher interaction of the two rounds",
+    "mixteacher": "MixTeacher (Liu et al. 2023) reduced: mixed-scale teacher - heat-maps from the image at scale "
+                  "1.0 and 0.75 (resized back) are combined by element-wise max before decoding (>= 0.5). "
+                  "Workshop: the student's multi-scale branch and promotion loss are omitted",
+    "rethinking_pl": "Rethinking Pseudo Labels (Li et al. 2022) reduced: certainty-aware pseudo labels - teacher "
+                     "boxes >= 0.3 weighted by score x localisation certainty (IoU with the best same-class box "
+                     "predicted on the flipped image, flipped back), kept when the weight >= 0.3; per-class "
+                     "re-weighting by inverse pseudo-label frequency",
+})
 
 
 def main():
@@ -121,13 +141,32 @@ def main():
             j = rng.choice(len(xu), a.bs)
             xs = strong(to_x(xu[j].to(dev)))
             loss = loss + det_loss(student(xs), targets(pl[j], dev))
+        elif m == "csd":
+            if step >= burn:
+                xu_ = ubatch()
+                p1 = torch.sigmoid(student(xu_)["hm"])
+                p2 = torch.sigmoid(student(xu_.flip(-1))["hm"]).flip(-1)
+                bg = (torch.maximum(p1, p2).amax(1, keepdim=True) > 0.5).float().detach()
+                w_ = min(1.0, (step - burn + 1) / max(1, a.steps // 4))
+                loss = loss + w_ * ((p1 - p2) ** 2 * bg).sum() / bg.sum().clamp_min(1)
         elif step >= burn:
             if teacher is None:
                 teacher = copy.deepcopy(student).eval()
+                if m == "ismt":
+                    teacher2 = copy.deepcopy(student).eval()
             xw = ubatch()
             xs = strong(xw.clone())
             with torch.no_grad():
                 to = teacher(xw)
+                if m == "ismt":
+                    t2 = teacher2(xw)
+                    pm = (torch.sigmoid(to["hm"]) + torch.sigmoid(t2["hm"])) / 2
+                    to = dict(to, hm=torch.logit(pm.clamp(1e-5, 1 - 1e-5)))
+                if m == "mixteacher":
+                    xsm = F.interpolate(xw, scale_factor=0.75, mode="bilinear", align_corners=False)
+                    hs_ = F.interpolate(torch.sigmoid(teacher(xsm)["hm"]), size=to["hm"].shape[-2:],
+                                        mode="bilinear", align_corners=False)
+                    to = dict(to, hm=torch.logit(torch.maximum(torch.sigmoid(to["hm"]), hs_).clamp(1e-5, 1 - 1e-5)))
                 dets = decode(to)
             so = student(xs)
             if m == "humble_teacher":
@@ -170,6 +209,38 @@ def main():
                 ok = (lv_t <= lv_t.median()).float()
                 tg = tg[:3] + (tg[3] * ok,)
                 loss = loss + det_loss(so, tg)
+            elif m == "instant_teaching":
+                hb, hs = dets_to_boxes(dets, 0.5)
+                xw2 = ubatch()
+                with torch.no_grad():
+                    hb2, _ = dets_to_boxes(decode(teacher(xw2)), 0.5)
+                xm = 0.5 * xs + 0.5 * strong(xw2.clone())
+                loss = loss + det_loss(student(xm), targets(torch.cat([hb, hb2], 1), dev))
+            elif m == "ismt":
+                hb, hs = dets_to_boxes(dets, 0.5)
+                loss = loss + det_loss(so, targets(hb, dev))
+            elif m == "mixteacher":
+                hb, hs = dets_to_boxes(dets, 0.5)
+                loss = loss + det_loss(so, targets(hb, dev))
+            elif m == "rethinking_pl":
+                with torch.no_grad():
+                    dfl = decode(teacher(xw.flip(-1)))
+                hb, hs = dets_to_boxes(dets, 0.3)
+                fb, _ = dets_to_boxes(dfl, 0.3)
+                _, fb = flip(xw[:1], fb)
+                wt = torch.zeros_like(hs)
+                for i_ in range(len(hb)):
+                    for j_ in range(hb.shape[1]):
+                        c = hb[i_, j_, 0]
+                        if c < 0:
+                            continue
+                        cand = fb[i_][fb[i_, :, 0] == c]
+                        if len(cand):
+                            wt[i_, j_] = hs[i_, j_] * iou(hb[i_, j_, 1:][None], cand[:, 1:]).max()
+                hb[wt < 0.3] = -1
+                cnt_ = torch.bincount(hb[:, :, 0][hb[:, :, 0] >= 0].long(), minlength=3).float() + 1
+                cw = (cnt_.sum() / (3 * cnt_))[hb[:, :, 0].clamp_min(0).long()]
+                loss = loss + det_loss(so, targets(hb, dev, weights=(wt * cw).clamp(max=1)))
             else:                                                            # labelmatch
                 if (step - burn) % 500 == 0:
                     with torch.no_grad():
@@ -187,6 +258,8 @@ def main():
         opt.step()
         if teacher is not None:
             ema(teacher, student, 0.999)
+            if m == "ismt":
+                ema(teacher2, student, 0.99)
         if step % 25 == 0:
             run.log(step, loss=loss.item())
         if run.out_of_time():
