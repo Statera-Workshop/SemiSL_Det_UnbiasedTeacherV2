@@ -57,6 +57,10 @@ NOTES.update({
     "mixteacher": "MixTeacher (Liu et al. 2023) reduced: mixed-scale teacher - heat-maps from the image at scale "
                   "1.0 and 0.75 (resized back) are combined by element-wise max before decoding (>= 0.5). "
                   "Workshop: the student's multi-scale branch and promotion loss are omitted",
+    "dsl": "DSL (Chen et al. 2022) reduced: dense pseudo labels - the EMA teacher's sigmoid heat-map itself "
+           "(no box decoding) is the soft target of the student's heat-map on the strong view at every cell whose "
+           "teacher score >= 0.4 (adaptive filtering: per-class threshold = max(0.4, mean + std of the batch)); "
+           "box size / offset (and heat-map peaks) also learned from teacher boxes >= 0.5, weight 0.5",
     "rethinking_pl": "Rethinking Pseudo Labels (Li et al. 2022) reduced: certainty-aware pseudo labels - teacher "
                      "boxes >= 0.3 weighted by score x localisation certainty (IoU with the best same-class box "
                      "predicted on the flipped image, flipped back), kept when the weight >= 0.3; per-class "
@@ -209,6 +213,19 @@ def main():
                 ok = (lv_t <= lv_t.median()).float()
                 tg = tg[:3] + (tg[3] * ok,)
                 loss = loss + det_loss(so, tg)
+            elif m == "dsl":
+                with torch.no_grad():
+                    th = torch.sigmoid(to["hm"])
+                    thr = torch.maximum(torch.full_like(th.mean((0, 2, 3)), 0.4),
+                                        th.mean((0, 2, 3)) + th.std((0, 2, 3)))[None, :, None, None]
+                    dmask = (th >= thr).float()
+                ph = torch.sigmoid(so["hm"]).clamp(1e-4, 1 - 1e-4)
+                ld = -(dmask * (th * ph.log() + (1 - th) * (1 - ph).log())).sum() / dmask.sum().clamp_min(1)
+                neg = (1 - dmask) * ph ** 2 * (1 - ph).log().neg()
+                hb, hs = dets_to_boxes(dets, 0.5)
+                tg = targets(hb, dev)
+                lreg = det_loss(so, tg)
+                loss = loss + ld + neg.sum() / dmask.numel() * 10 + lreg * 0.5
             elif m == "instant_teaching":
                 hb, hs = dets_to_boxes(dets, 0.5)
                 xw2 = ubatch()
